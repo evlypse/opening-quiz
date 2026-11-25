@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Diagnostic AnimeThemes</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 900px; margin: 24px auto; padding: 0 14px; }
+    pre { background: #f4f4f8; border: 1px solid #ddd; border-radius: 8px; padding: 12px; white-space: pre-wrap; word-break: break-word; font-size: 0.85rem; }
+    button { padding: 10px 18px; font-size: 1rem; border-radius: 8px; border: 0; background: #6a47d8; color: #fff; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <h1>Diagnostic de la connexion à AnimeThemes</h1>
+  <p>Cette page teste l'accès à l'API GraphQL d'AnimeThemes et affiche le résultat. En cas de problème, envoie une capture d'écran de ce qui s'affiche.</p>
+  <button id="go" type="button">Lancer le test</button>
+  <pre id="out">Clique sur « Lancer le test ».</pre>
+  <script src="js/gql.js?v=20261099"></script>
+  <script>
+    document.getElementById('go').addEventListener('click', async function () {
+      var out = document.getElementById('out');
+      out.textContent = '';
+      var add = function (m) { out.textContent += m + '\n'; };
+      try { await window.AT_GQL.diagnose(add); } catch (e) { add('Erreur : ' + e.message); }
+    });
+  </script>
+</body>
+</html>

@@ -731,8 +731,21 @@
     const relayUrl = LEAD_PROXY ? LEAD_PROXY + (LEAD_PROXY.indexOf('?') < 0 ? '?' : '&') + 'api=' + encodeURIComponent(path + (qs ? '?' + qs : '')) : '';
     let res = null, switched = false;
     if (Date.now() < apiPausedUntil) {
-      lastFail = 'AnimeThemes ne répond pas (erreur 503)';
+      lastFail = 'AnimeThemes ne répond pas';
       throw new Error('AnimeThemes en pause');
+    }
+    // L'ancienne API (api.animethemes.moe) est abandonnée par AnimeThemes (erreur 503) : on passe par leur API GraphQL,
+    // dont gql.js remet les réponses dans la forme que le reste du site connaît.
+    if (window.AT_GQL && window.AT_GQL.supports(path)) {
+      try {
+        const gres = await window.AT_GQL.request(path, params, signal);
+        if (gres) { apiFailStreak = 0; return gres; }
+      } catch (e) {
+        if (e && e.name === 'AbortError') throw e;
+        lastFail = String((e && e.message) || e).slice(0, 140);
+        if (++apiFailStreak >= 6) { apiFailStreak = 0; apiPausedUntil = Date.now() + 60 * 1000; lastFail = 'AnimeThemes ne répond pas'; }
+        throw e;
+      }
     }
     for (let attempt = 0; attempt < tries; attempt++) {
       const wait = apiBackoffUntil - Date.now();
@@ -771,7 +784,7 @@
         retry = true;
       }
       if (retry) {
-        if (++apiFailStreak >= 6) { apiFailStreak = 0; apiPausedUntil = Date.now() + 60 * 1000; lastFail = 'AnimeThemes ne répond pas (erreur 503)'; }
+        if (++apiFailStreak >= 6) { apiFailStreak = 0; apiPausedUntil = Date.now() + 60 * 1000; lastFail = 'AnimeThemes ne répond pas'; }
         if (attempt === tries - 1) {
           if (res && res.status === 429) throw new Error('Trop de requêtes (429)');
           return res;
@@ -1843,7 +1856,7 @@
     if (info === null) return;
     if (!info) {
       showLoadError(/ne répond pas/.test(lastFail)
-        ? 'AnimeThemes ne répond pas en ce moment (erreur 503) : ce n\'est pas un problème de ton site. Patiente quelques minutes puis clique sur « Suivant ».'
+        ? 'AnimeThemes ne répond pas en ce moment : ce n\'est pas un problème de ton site. Patiente quelques minutes puis clique sur « Suivant ».'
         : 'Impossible de charger un opening (' + (lastFail || 'connexion ?') + '). Clique sur « Suivant » pour réessayer.');
       return;
     }

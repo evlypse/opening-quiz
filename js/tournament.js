@@ -362,6 +362,14 @@
   // Demande à l'API d'AnimeThemes ; si elle refuse le navigateur (503…), on passe par le relais Cloudflare
   const RELAY = 'https://opening-proxy.lansorrien.workers.dev/';
   async function apiGet(url) {
+    // L'ancienne API d'AnimeThemes (503) est remplacée par leur API GraphQL, via gql.js
+    if (window.AT_GQL) {
+      const u0 = new URL(url);
+      const params = {};
+      u0.searchParams.forEach((v, k) => { params[k] = v; });
+      const r = await window.AT_GQL.request(u0.pathname, params);
+      if (r) return r;
+    }
     try {
       const r = await fetch(url);
       if (r.status !== 429 && r.status < 500) return r;
