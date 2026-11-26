@@ -223,20 +223,49 @@
     return s;
   }
 
-  function rootField(S, names) {
+  const norm = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  // Nom réel d'un argument (sans tenir compte des majuscules / tirets bas) ; null s'il n'existe pas
+  const argKey = (f, name) => Object.keys(f.a || {}).find((k) => norm(k) === norm(name)) || null;
+
+  function elemTypeName(S, tname) {
+    const T = S.types[tname];
+    if (!T) return tname;
+    if (T.f.data && T.f.data.t) return T.f.data.t;
+    if (T.f.nodes && T.f.nodes.t) return T.f.nodes.t;
+    return tname;
+  }
+
+  // Cherche un champ de la requête racine : d'abord par nom, puis par le type qu'il renvoie
+  function findRoot(S, names, typeName, shape, argOk) {
     const Q = S.types[S.q];
-    const nm = names.find((n) => Q && Q.f[n]);
-    return nm ? { name: nm, f: Q.f[nm] } : null;
+    if (!Q) return null;
+    const keys = Object.keys(Q.f).filter((k) => !k.startsWith('__'));
+    const isList = (k) => { const T = S.types[Q.f[k].t]; return !!(Q.f[k].l || (T && (T.f.data || T.f.nodes))); };
+    const shapeOk = (k) => (shape === 'list' ? isList(k) : !isList(k)) && (!argOk || argOk(Q.f[k]));
+    for (const n of names) {
+      const k = keys.find((x) => norm(x) === norm(n));
+      if (k && shapeOk(k)) return { name: k, f: Q.f[k] };
+    }
+    const cands = keys.filter((k) => norm(elemTypeName(S, Q.f[k].t)) === norm(typeName) && shapeOk(k));
+    cands.sort((x, y) => (/pagination/i.test(y) ? 1 : 0) - (/pagination/i.test(x) ? 1 : 0));
+    return cands.length ? { name: cands[0], f: Q.f[cands[0]] } : null;
+  }
+
+  function missingRoot(S, what) {
+    const Q = S.types[S.q];
+    return new Error('GraphQL : ' + what + ' introuvable (champs disponibles : ' + Object.keys((Q && Q.f) || {}).filter((k) => !k.startsWith('__')).join(', ') + ')');
   }
 
   // Filtre « champ = valeur » écrit selon ce que le schéma accepte ; '' si impossible
   function filterLit(S, rf, cond) {
-    const ft = rf.f.a.filter;
+    const fk = argKey(rf.f, 'filter');
+    const ft = fk && rf.f.a[fk];
     const T = ft && S.types[ft];
     if (!T) return '';
     const parts = [];
-    for (const [k, v] of Object.entries(cond)) {
-      const inp = T.i[k];
+    for (const [k0, v] of Object.entries(cond)) {
+      const k = Object.keys(T.i).find((x) => norm(x) === norm(k0));
+      const inp = k && T.i[k];
       if (!inp) return '';
       const IT = S.types[inp.t];
       const lit = (leaf) => (leaf && leaf.k === 'ENUM' ? String(v) : (typeof v === 'number' ? String(v) : js(v)));
@@ -245,7 +274,7 @@
         parts.push(k + ': {eq: ' + lit(ET || { k: eq.k }) + '}');
       } else parts.push(k + ': ' + lit(IT || { k: inp.k }));
     }
-    return parts.length ? 'filter: {' + parts.join(', ') + '}' : '';
+    return parts.length ? fk + ': {' + parts.join(', ') + '}' : '';
   }
 
   /* ------------------------------------------------------------------
@@ -362,9 +391,17 @@
     /* /anime/{slug} */
     if ((m = /^\/anime\/([^/?]+)$/.exec(path))) {
       const slug = decodeURIComponent(m[1]);
-      const rf = rootField(S, ['anime']);
-      if (!rf) throw new Error('GraphQL : champ « anime » introuvable');
-      const arg = rf.f.a.slug !== undefined ? '(slug: ' + js(slug) + ')' : '';
+      const rf = findRoot(S, ['anime'], 'anime', 'single', (f) => !!argKey(f, 'slug'));
+      if (!rf) {
+        const lf = findRoot(S, ['animePagination', 'animes', 'animeAll'], 'anime', 'list');
+        const fl = lf && filterLit(S, lf, { slug });
+        if (!lf || !fl) throw missingRoot(S, 'la recherche d\'un anime par son nom interne');
+        const selL = build(S, elemTypeName(S, lf.f.t), animeSpec(w, true), o);
+        const rr = await runList(S, lf, '(' + (argKey(lf.f, 'first') ? argKey(lf.f, 'first') + ': 1, ' : '') + fl + ')', selL, signal);
+        if (!rr.rows.length) return respond(404, { message: 'Introuvable' });
+        return respond(200, { anime: normAnime(rr.rows[0]) });
+      }
+      const arg = '(' + argKey(rf.f, 'slug') + ': ' + js(slug) + ')';
       const sel = build(S, rf.f.t, animeSpec(w, true), o);
       const data = await gql('{ ' + rf.name + arg + ' { ' + sel + ' } }', signal);
       const n = data[rf.name];
@@ -374,16 +411,14 @@
 
     /* /anime?q=…&page[size]=…  ou  /anime?filter[year]=… */
     if (path === '/anime') {
-      let rf = rootField(S, ['animePagination', 'animes', 'animeAll']);
+      let rf = findRoot(S, ['animePagination', 'animes', 'animeAll'], 'anime', 'list');
       let selection, argStr = '';
       if (rf) {
         selection = build(S, S.types[rf.f.t] && (S.types[rf.f.t].f.data ? S.types[rf.f.t].f.data.t : S.types[rf.f.t].f.nodes ? S.types[rf.f.t].f.nodes.t : rf.f.t), animeSpec(w, true), o);
         const parts = [];
-        if (rf.f.a.first !== undefined) parts.push('first: ' + size);
-        if (rf.f.a.page !== undefined) parts.push('page: ' + pageNo);
-        if (params.q) {
-          if (rf.f.a.search !== undefined) parts.push('search: ' + js(String(params.q)));
-        }
+        if (argKey(rf.f, 'first')) parts.push(argKey(rf.f, 'first') + ': ' + size);
+        if (argKey(rf.f, 'page')) parts.push(argKey(rf.f, 'page') + ': ' + pageNo);
+        if (params.q && argKey(rf.f, 'search')) parts.push(argKey(rf.f, 'search') + ': ' + js(String(params.q)));
         if (params['filter[year]']) { const fl = filterLit(S, rf, { year: Number(params['filter[year]']) }); if (fl) parts.push(fl); }
         argStr = parts.length ? '(' + parts.join(', ') + ')' : '';
         const r = await runList(S, rf, argStr, selection, signal);
@@ -392,30 +427,38 @@
         return respond(200, { anime: rows, links: { last: lastPageUrl('anime', r.total, size) }, meta: { total: r.total } });
       }
       // Dernier recours : le champ « search »
-      const sf = rootField(S, ['search']);
+      const sf = findRoot(S, ['search'], 'search', 'single');
       if (sf && params.q) {
         const ST = S.types[sf.f.t];
         const af = ST && ST.f.anime;
         if (af) {
           const sel = build(S, af.t, animeSpec(w, true), o);
           const parts = [];
-          if (sf.f.a.search !== undefined) parts.push('search: ' + js(String(params.q)));
-          if (sf.f.a.first !== undefined) parts.push('first: ' + size);
+          if (argKey(sf.f, 'search')) parts.push(argKey(sf.f, 'search') + ': ' + js(String(params.q)));
+          if (argKey(sf.f, 'first')) parts.push(argKey(sf.f, 'first') + ': ' + size);
           const data = await gql('{ ' + sf.name + (parts.length ? '(' + parts.join(', ') + ')' : '') + ' { anime { ' + sel + ' } } }', signal);
           const rows = list(data[sf.name] && data[sf.name].anime).map(normAnime);
           return respond(200, { anime: rows, links: { last: lastPageUrl('anime', rows.length, size) }, meta: { total: rows.length } });
         }
       }
-      throw new Error('GraphQL : aucune requête de liste d\'animes disponible');
+      throw missingRoot(S, 'la liste d\'animes');
     }
 
     /* /animetheme/{id} */
     if ((m = /^\/animetheme\/(\d+)$/.exec(path))) {
       const id = Number(m[1]);
-      const rf = rootField(S, ['animetheme']);
-      if (!rf) throw new Error('GraphQL : champ « animetheme » introuvable');
-      const argName = rf.f.a.id !== undefined ? 'id' : rf.f.a.theme_id !== undefined ? 'theme_id' : null;
-      if (!argName) throw new Error('GraphQL : « animetheme » sans argument id');
+      const idArg = (f) => argKey(f, 'id') || argKey(f, 'theme_id') || argKey(f, 'themeId') || Object.keys(f.a || {}).find((k) => /id$/i.test(k)) || null;
+      const rf = findRoot(S, ['animetheme', 'animeTheme'], 'animetheme', 'single', (f) => !!idArg(f));
+      if (!rf) {
+        const lf = findRoot(S, ['animethemePagination', 'animeThemePagination', 'animethemes', 'animeThemes'], 'animetheme', 'list');
+        const fl = lf && filterLit(S, lf, { id });
+        if (!lf || !fl) throw missingRoot(S, 'la recherche d\'un opening par son identifiant');
+        const selL = build(S, elemTypeName(S, lf.f.t), themeSpec(w, true), o);
+        const rr = await runList(S, lf, '(' + (argKey(lf.f, 'first') ? argKey(lf.f, 'first') + ': 1, ' : '') + fl + ')', selL, signal);
+        if (!rr.rows.length) return respond(404, { message: 'Introuvable' });
+        return respond(200, { animetheme: normTheme(rr.rows[0]) });
+      }
+      const argName = idArg(rf.f);
       const sel = build(S, rf.f.t, themeSpec(w, true), o);
       const data = await gql('{ ' + rf.name + '(' + argName + ': ' + id + ') { ' + sel + ' } }', signal);
       const n = data[rf.name];
@@ -425,14 +468,14 @@
 
     /* /animetheme?filter[type]=OP&page[size]=…&page[number]=… */
     if (path === '/animetheme') {
-      const rf = rootField(S, ['animethemePagination', 'animethemes', 'animethemeAll']);
-      if (!rf) throw new Error('GraphQL : liste d\'openings introuvable');
+      const rf = findRoot(S, ['animethemePagination', 'animeThemePagination', 'animethemes', 'animeThemes'], 'animetheme', 'list');
+      if (!rf) throw missingRoot(S, 'la liste des openings');
       const T = S.types[rf.f.t];
       const itemType = T && (T.f.data ? T.f.data.t : T.f.nodes ? T.f.nodes.t : rf.f.t);
       const sel = build(S, itemType, themeSpec(w, true), o);
       const parts = [];
-      if (rf.f.a.first !== undefined) parts.push('first: ' + size);
-      if (rf.f.a.page !== undefined) parts.push('page: ' + pageNo);
+      if (argKey(rf.f, 'first')) parts.push(argKey(rf.f, 'first') + ': ' + size);
+      if (argKey(rf.f, 'page')) parts.push(argKey(rf.f, 'page') + ': ' + pageNo);
       if (params['filter[type]']) { const fl = filterLit(S, rf, { type: String(params['filter[type]']) }); if (fl) parts.push(fl); }
       const r = await runList(S, rf, parts.length ? '(' + parts.join(', ') + ')' : '', sel, signal);
       let rows = r.rows.map(normTheme);
@@ -475,10 +518,12 @@
     try { S = await ensureSchema(); say('   OK, transport : ' + (state.transport ? state.transport.via + ' → ' + state.transport.ep : '?') + ' · ' + Object.keys(S.types).length + ' types lus'); }
     catch (e) { say('   ÉCHEC : ' + e.message); say('   Journal : ' + state.log.join(' / ')); return; }
     const Q = S.types[S.q];
-    say('2. Requêtes disponibles : ' + Object.keys(Q.f).filter((n) => !n.startsWith('__')).join(', '));
+    say('2. Requêtes disponibles :');
+    Object.keys(Q.f).filter((n) => !n.startsWith('__')).forEach((n) => say('   ' + n + '(' + Object.keys(Q.f[n].a || {}).join(', ') + ') → ' + Q.f[n].t + (Q.f[n].l ? ' [liste]' : '')));
     ['Anime', 'AnimeTheme', 'AnimeThemeEntry', 'Video', 'Audio', 'Song', 'Image', 'Artist', 'Performance'].forEach((n) => {
-      const T = S.types[n];
-      say('   ' + n + ' : ' + (T ? Object.keys(T.f).join(', ') : '(absent)'));
+      const real = Object.keys(S.types).find((k) => norm(k) === norm(n));
+      const T = real && S.types[real];
+      say('   Type ' + (real || n) + ' : ' + (T ? Object.keys(T.f).join(', ') : '(absent)'));
     });
     const tests = [
       ['Fiche d\'un anime par son nom interne', '/anime/shaman_king_2021', { include: 'animethemes.animethemeentries.videos.audio,animethemes.song.artists,animesynonyms,resources,images' }],
