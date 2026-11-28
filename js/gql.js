@@ -279,6 +279,16 @@
 
   // Filtre « champ = valeur » écrit selon ce que le schéma accepte ; '' si impossible
   function filterLit(S, rf, cond) {
+    // Cette API filtre par arguments directs : animethemePagination(id: 12, type: OP), animePagination(year: 2020)…
+    const direct = [];
+    let allDirect = true;
+    for (const [k0, v] of Object.entries(cond)) {
+      const ak = argKey(rf.f, k0);
+      if (!ak) { allDirect = false; break; }
+      const AT = S.types[rf.f.a[ak]];
+      direct.push(ak + ': ' + (AT && AT.k === 'ENUM' ? String(v) : (typeof v === 'number' ? String(v) : js(v))));
+    }
+    if (allDirect && direct.length) return direct.join(', ');
     const fk = argKey(rf.f, 'filter');
     const ft = fk && rf.f.a[fk];
     const T = ft && S.types[ft];
@@ -345,7 +355,7 @@
     }
     const seen = new Set();
     artists = artists.filter((a) => (a.name && !seen.has(a.name) ? (seen.add(a.name), true) : false));
-    return { title: sg.title, artists };
+    return { title: sg.title || '', artists };
   }
 
   function normVideo(v) {
@@ -478,7 +488,20 @@
     /* /animetheme/{id} */
     if ((m = /^\/animetheme\/(\d+)$/.exec(path))) {
       const id = Number(m[1]);
-      // 1) L'API n'a pas de requête « un opening par son numéro » : on retrouve l'anime auquel il appartient (index)
+      // 1) La liste des openings filtrée par identifiant : une seule requête, tout y est
+      const lf = findRoot(S, ['animethemePagination', 'animeThemePagination', 'animethemes', 'animeThemes'], 'animetheme', 'list');
+      if (lf) {
+        for (const key of ['id', 'ids', 'themeId']) {
+          const fl = filterLit(S, lf, { [key]: id });
+          if (!fl) continue;
+          const selL = build(S, elemTypeName(S, lf.f.t), themeSpec(w, true), o);
+          const rr = await runList(S, lf, '(' + (argKey(lf.f, 'first') ? argKey(lf.f, 'first') + ': 1, ' : '') + fl + ')', selL, signal);
+          const row = rr.rows.map(normTheme).find((t) => String(t.id) === String(id));
+          if (row) { rememberThemes({ slug: row.anime && row.anime.slug, animethemes: [row] }); return respond(200, { animetheme: row }); }
+          break;
+        }
+      }
+      // 2) Sinon : on retrouve l'anime auquel il appartient (index des openings déjà vus)
       const slug = themeIdx.get(String(id));
       if (slug) {
         const r0 = await request('/anime/' + encodeURIComponent(slug), { include: 'animethemes.animethemeentries.videos.audio,animethemes.song.artists,animesynonyms,resources,images' }, signal);
@@ -491,7 +514,7 @@
           return respond(200, { animetheme: Object.assign({}, th, { anime: lite }) });
         }
       }
-      // 2) Un champ dédié, s'il existe
+      // 3) Un champ dédié, s'il existe
       const idArg = (f) => argKey(f, 'id') || argKey(f, 'theme_id') || argKey(f, 'themeId') || Object.keys(f.a || {}).find((k) => /id$/i.test(k)) || null;
       const rf = findRoot(S, ['animetheme', 'animeTheme'], 'animetheme', 'single', (f) => !!idArg(f));
       if (rf) {
@@ -502,19 +525,7 @@
         if (!n) return respond(404, { message: 'Introuvable' });
         return respond(200, { animetheme: normTheme(n) });
       }
-      // 3) La liste des openings, filtrée par identifiant
-      const lf = findRoot(S, ['animethemePagination', 'animeThemePagination', 'animethemes', 'animeThemes'], 'animetheme', 'list');
-      if (lf) {
-        for (const key of ['id', 'ids', 'themeId']) {
-          const fl = filterLit(S, lf, { [key]: id });
-          if (!fl) continue;
-          const selL = build(S, elemTypeName(S, lf.f.t), themeSpec(w, true), o);
-          const rr = await runList(S, lf, '(' + (argKey(lf.f, 'first') ? argKey(lf.f, 'first') + ': 1, ' : '') + fl + ')', selL, signal);
-          const row = rr.rows.map(normTheme).find((t) => String(t.id) === String(id));
-          if (row) { rememberThemes({ slug: row.anime && row.anime.slug, animethemes: [row] }); return respond(200, { animetheme: row }); }
-        }
-      }
-      note('opening ' + id + ' introuvable (pas dans l\'index, pas de requête dédiée)');
+      note('opening ' + id + ' introuvable');
       return respond(404, { message: 'Introuvable' });
     }
 
@@ -582,6 +593,7 @@
       ['Fiche d\'un anime par son nom interne', '/anime/shaman_king_2021', { include: 'animethemes.animethemeentries.videos.audio,animethemes.song.artists,animesynonyms,resources,images' }],
       ['Recherche « eminence »', '/anime', { q: 'eminence', 'page[size]': 5, include: 'animesynonyms' }],
       ['Openings (nombre total)', '/animetheme', { 'filter[type]': 'OP', 'page[size]': 1 }],
+      ['Un opening précis par son numéro (n° 1)', '/animetheme/1', { include: 'anime,animethemeentries.videos.audio,song.artists' }],
       ['Un opening au hasard', '/animetheme', { 'filter[type]': 'OP', 'page[size]': 1, 'page[number]': 123, include: 'anime,animethemeentries.videos.audio,song.artists' }]
     ];
     let n = 3;
@@ -597,7 +609,7 @@
         } else if (Array.isArray(j.anime)) say('   OK : ' + j.anime.map((a) => a.name).join(' | ') + ' · total ' + (j.meta && j.meta.total));
         else if (Array.isArray(j.animethemes)) {
           const t = j.animethemes[0];
-          say('   OK : ' + j.animethemes.length + ' résultat(s), total ' + (j.meta && j.meta.total) + (t ? ' · ' + t.slug + ' de ' + (t.anime && t.anime.name) + ' — ' + (t.song && t.song.title) : ''));
+          say('   OK : ' + j.animethemes.length + ' résultat(s), total ' + (j.meta && j.meta.total) + (t ? ' · ' + t.slug + ' de ' + (t.anime && t.anime.name) + ' — chanson : ' + JSON.stringify(t.song) : ''));
         } else say('   Réponse : ' + JSON.stringify(j).slice(0, 200));
       } catch (e) { say('   ÉCHEC : ' + e.message); }
     }
