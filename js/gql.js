@@ -17,7 +17,7 @@
   const ENDPOINTS = ['https://graphql.animethemes.moe/', 'https://graphql.animethemes.moe/graphql'];
   const RELAY = 'https://opening-proxy.lansorrien.workers.dev/';   // relais Cloudflare (secours si le navigateur est bloqué)
   const NORELAY = /[?&]norelay\b/.test(location.search);
-  const SCHEMA_KEY = 'opening-quiz-gqlschema-v2';
+  const SCHEMA_KEY = 'opening-quiz-gqlschema-v3';
   const SCHEMA_TTL = 24 * 3600 * 1000;
 
   const js = (v) => JSON.stringify(v);
@@ -29,6 +29,25 @@
   };
 
   const state = { transport: null, schema: null, lastError: '', log: [] };
+
+  // Cette API n'a pas de requête « un opening par son numéro » : on retient, pour chaque opening vu dans une réponse,
+  // l'anime auquel il appartient, puis on redemande cet anime pour retrouver l'opening.
+  const IDX_KEY = 'opening-quiz-themeidx-v1';
+  const themeIdx = (() => { try { return new Map(Object.entries(JSON.parse(store.get(IDX_KEY) || '{}'))); } catch (e) { return new Map(); } })();
+  let idxTimer = 0;
+  function rememberThemes(a) {
+    if (!a || !a.slug || !a.animethemes) return;
+    let changed = false;
+    a.animethemes.forEach((t) => { if (t && t.id !== undefined && t.id !== null && themeIdx.get(String(t.id)) !== a.slug) { themeIdx.set(String(t.id), a.slug); changed = true; } });
+    if (changed && !idxTimer) {
+      idxTimer = setTimeout(() => {
+        idxTimer = 0;
+        let entries = Array.from(themeIdx.entries());
+        if (entries.length > 6000) { entries = entries.slice(entries.length - 6000); themeIdx.clear(); entries.forEach(([k, v]) => themeIdx.set(k, v)); }
+        store.set(IDX_KEY, js(Object.fromEntries(entries)));
+      }, 1500);
+    }
+  }
   const note = (m) => { state.log.push(m); if (state.log.length > 60) state.log.shift(); };
 
   /* ------------------------------------------------------------------
@@ -112,7 +131,7 @@
         (f.args || []).forEach((x) => { a[x.name] = base(x.type).t; });
         T.f[f.name] = { t: b.t, k: b.k, l: b.l, a };
       });
-      (t.inputFields || []).forEach((f) => { const b = base(f.type); T.i[f.name] = { t: b.t, k: b.k }; });
+      (t.inputFields || []).forEach((f) => { const b = base(f.type); T.i[f.name] = { t: b.t, k: b.k, l: b.l }; });
       (t.enumValues || []).forEach((e) => T.e.push(e.name));
       (t.possibleTypes || []).forEach((p) => T.p.push(p.name));
       S.types[t.name] = T;
@@ -139,19 +158,20 @@
    * ------------------------------------------------------------------ */
   const isLeaf = (S, f) => f && (f.k === 'SCALAR' || f.k === 'ENUM');
 
+  const normKey = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const fieldOf = (T, n) => (T.f[n] ? n : Object.keys(T.f).find((k) => normKey(k) === normKey(n)));
+
   function build(S, typeName, spec, o) {
     const T = S.types[typeName];
     if (!T) return '';
     const out = [];
     for (const item of spec) {
       if (typeof item === 'string' || Array.isArray(item)) {
-        const names = [].concat(item);
-        const nm = names.find((n) => isLeaf(S, T.f[n]));
+        const nm = [].concat(item).map((n) => fieldOf(T, n)).find((n) => n && isLeaf(S, T.f[n]));
         if (nm) out.push(nm);
         continue;
       }
-      const names = [].concat(item.f);
-      const nm = names.find((n) => T.f[n] && !isLeaf(S, T.f[n]));
+      const nm = [].concat(item.f).map((n) => fieldOf(T, n)).find((n) => n && !isLeaf(S, T.f[n]));
       if (!nm) continue;
       const f = T.f[nm];
       const target = S.types[f.t];
@@ -164,7 +184,8 @@
         inner = (direct + ' ' + parts.join(' ')).trim();
       } else inner = build(S, f.t, item.s, o);
       if (!inner.trim() || inner.trim() === 'nodes {  }') continue;
-      const args = f.l && f.a.first !== undefined && !(o && o.noFirst) ? '(first: ' + (item.n || 100) + ')' : '';
+      const fa = Object.keys(f.a || {}).find((k) => normKey(k) === 'first');
+      const args = f.l && fa && !(o && o.noFirst) ? '(' + fa + ': ' + (item.n || 100) + ')' : '';
       out.push(nm + args + ' { ' + inner + ' }');
     }
     return out.join(' ');
@@ -208,9 +229,9 @@
     return s;
   }
   function themeSpec(w, withAnime) {
-    const s = [['id', 'theme_id'], 'type', 'sequence', 'slug', 'group', { f: 'group', s: ['name', 'slug'] }];
+    const s = [['id', 'theme_id'], 'type', 'sequence', 'slug', 'group', { f: ['group', 'themegroup'], s: ['name', 'slug'] }];
     if (w.song || w.artists) s.push({ f: 'song', s: songSpec(w) });
-    if (w.entries || w.videos || w.audio) s.push({ f: 'animethemeentries', s: entrySpec(w) });
+    if (w.entries || w.videos || w.audio) s.push({ f: ['animethemeentries', 'entries'], s: entrySpec(w) });
     if (withAnime) s.push({ f: 'anime', s: animeSpec({ syn: true, images: w.images, resources: w.resources }, false) });
     return s;
   }
@@ -219,7 +240,7 @@
     if (w.syn) s.push(SYN);
     if (w.resources) s.push({ f: 'resources', s: ['link', 'site', ['external_id', 'externalId']] });
     if (w.images) s.push({ f: 'images', s: ['link', 'facet'] });
-    if (withThemes && w.themes) s.push({ f: 'animethemes', s: themeSpec(w, false) });
+    if (withThemes && w.themes) s.push({ f: ['animethemes', 'themes'], s: themeSpec(w, false) });
     return s;
   }
 
@@ -272,7 +293,11 @@
       if (IT && IT.k === 'INPUT_OBJECT' && IT.i.eq) {
         const eq = IT.i.eq; const ET = S.types[eq.t];
         parts.push(k + ': {eq: ' + lit(ET || { k: eq.k }) + '}');
-      } else parts.push(k + ': ' + lit(IT || { k: inp.k }));
+      } else if (IT && IT.k === 'INPUT_OBJECT' && IT.i.in) {
+        const inn = IT.i.in; const ET = S.types[inn.t];
+        parts.push(k + ': {in: [' + lit(ET || { k: inn.k }) + ']}');
+      } else if (inp.l) parts.push(k + ': [' + lit(IT || { k: inp.k }) + ']');
+      else parts.push(k + ': ' + lit(IT || { k: inp.k }));
     }
     return parts.length ? fk + ': {' + parts.join(', ') + '}' : '';
   }
@@ -399,14 +424,18 @@
         const selL = build(S, elemTypeName(S, lf.f.t), animeSpec(w, true), o);
         const rr = await runList(S, lf, '(' + (argKey(lf.f, 'first') ? argKey(lf.f, 'first') + ': 1, ' : '') + fl + ')', selL, signal);
         if (!rr.rows.length) return respond(404, { message: 'Introuvable' });
-        return respond(200, { anime: normAnime(rr.rows[0]) });
+        const nb = normAnime(rr.rows[0]);
+        rememberThemes(nb);
+        return respond(200, { anime: nb });
       }
       const arg = '(' + argKey(rf.f, 'slug') + ': ' + js(slug) + ')';
       const sel = build(S, rf.f.t, animeSpec(w, true), o);
       const data = await gql('{ ' + rf.name + arg + ' { ' + sel + ' } }', signal);
       const n = data[rf.name];
       if (!n) return respond(404, { message: 'Introuvable' });
-      return respond(200, { anime: normAnime(n) });
+      const na = normAnime(n);
+      rememberThemes(na);
+      return respond(200, { anime: na });
     }
 
     /* /anime?q=…&page[size]=…  ou  /anime?filter[year]=… */
@@ -423,6 +452,7 @@
         argStr = parts.length ? '(' + parts.join(', ') + ')' : '';
         const r = await runList(S, rf, argStr, selection, signal);
         let rows = r.rows.map(normAnime);
+        rows.forEach(rememberThemes);
         if (params['filter[year]']) rows = rows.filter((a) => !a.year || a.year === Number(params['filter[year]']));
         return respond(200, { anime: rows, links: { last: lastPageUrl('anime', r.total, size) }, meta: { total: r.total } });
       }
@@ -438,6 +468,7 @@
           if (argKey(sf.f, 'first')) parts.push(argKey(sf.f, 'first') + ': ' + size);
           const data = await gql('{ ' + sf.name + (parts.length ? '(' + parts.join(', ') + ')' : '') + ' { anime { ' + sel + ' } } }', signal);
           const rows = list(data[sf.name] && data[sf.name].anime).map(normAnime);
+          rows.forEach(rememberThemes);
           return respond(200, { anime: rows, links: { last: lastPageUrl('anime', rows.length, size) }, meta: { total: rows.length } });
         }
       }
@@ -447,23 +478,44 @@
     /* /animetheme/{id} */
     if ((m = /^\/animetheme\/(\d+)$/.exec(path))) {
       const id = Number(m[1]);
+      // 1) L'API n'a pas de requête « un opening par son numéro » : on retrouve l'anime auquel il appartient (index)
+      const slug = themeIdx.get(String(id));
+      if (slug) {
+        const r0 = await request('/anime/' + encodeURIComponent(slug), { include: 'animethemes.animethemeentries.videos.audio,animethemes.song.artists,animesynonyms,resources,images' }, signal);
+        const j0 = await r0.json();
+        const a0 = j0 && j0.anime;
+        const th = a0 && (a0.animethemes || []).find((t) => String(t.id) === String(id));
+        if (th) {
+          const lite = Object.assign({}, a0);
+          delete lite.animethemes;
+          return respond(200, { animetheme: Object.assign({}, th, { anime: lite }) });
+        }
+      }
+      // 2) Un champ dédié, s'il existe
       const idArg = (f) => argKey(f, 'id') || argKey(f, 'theme_id') || argKey(f, 'themeId') || Object.keys(f.a || {}).find((k) => /id$/i.test(k)) || null;
       const rf = findRoot(S, ['animetheme', 'animeTheme'], 'animetheme', 'single', (f) => !!idArg(f));
-      if (!rf) {
-        const lf = findRoot(S, ['animethemePagination', 'animeThemePagination', 'animethemes', 'animeThemes'], 'animetheme', 'list');
-        const fl = lf && filterLit(S, lf, { id });
-        if (!lf || !fl) throw missingRoot(S, 'la recherche d\'un opening par son identifiant');
-        const selL = build(S, elemTypeName(S, lf.f.t), themeSpec(w, true), o);
-        const rr = await runList(S, lf, '(' + (argKey(lf.f, 'first') ? argKey(lf.f, 'first') + ': 1, ' : '') + fl + ')', selL, signal);
-        if (!rr.rows.length) return respond(404, { message: 'Introuvable' });
-        return respond(200, { animetheme: normTheme(rr.rows[0]) });
+      if (rf) {
+        const argName = idArg(rf.f);
+        const sel = build(S, rf.f.t, themeSpec(w, true), o);
+        const data = await gql('{ ' + rf.name + '(' + argName + ': ' + id + ') { ' + sel + ' } }', signal);
+        const n = data[rf.name];
+        if (!n) return respond(404, { message: 'Introuvable' });
+        return respond(200, { animetheme: normTheme(n) });
       }
-      const argName = idArg(rf.f);
-      const sel = build(S, rf.f.t, themeSpec(w, true), o);
-      const data = await gql('{ ' + rf.name + '(' + argName + ': ' + id + ') { ' + sel + ' } }', signal);
-      const n = data[rf.name];
-      if (!n) return respond(404, { message: 'Introuvable' });
-      return respond(200, { animetheme: normTheme(n) });
+      // 3) La liste des openings, filtrée par identifiant
+      const lf = findRoot(S, ['animethemePagination', 'animeThemePagination', 'animethemes', 'animeThemes'], 'animetheme', 'list');
+      if (lf) {
+        for (const key of ['id', 'ids', 'themeId']) {
+          const fl = filterLit(S, lf, { [key]: id });
+          if (!fl) continue;
+          const selL = build(S, elemTypeName(S, lf.f.t), themeSpec(w, true), o);
+          const rr = await runList(S, lf, '(' + (argKey(lf.f, 'first') ? argKey(lf.f, 'first') + ': 1, ' : '') + fl + ')', selL, signal);
+          const row = rr.rows.map(normTheme).find((t) => String(t.id) === String(id));
+          if (row) { rememberThemes({ slug: row.anime && row.anime.slug, animethemes: [row] }); return respond(200, { animetheme: row }); }
+        }
+      }
+      note('opening ' + id + ' introuvable (pas dans l\'index, pas de requête dédiée)');
+      return respond(404, { message: 'Introuvable' });
     }
 
     /* /animetheme?filter[type]=OP&page[size]=…&page[number]=… */
@@ -479,6 +531,7 @@
       if (params['filter[type]']) { const fl = filterLit(S, rf, { type: String(params['filter[type]']) }); if (fl) parts.push(fl); }
       const r = await runList(S, rf, parts.length ? '(' + parts.join(', ') + ')' : '', sel, signal);
       let rows = r.rows.map(normTheme);
+      rows.forEach((t) => { if (t && t.anime && t.anime.slug) rememberThemes({ slug: t.anime.slug, animethemes: [t] }); });
       if (params['filter[type]']) rows = rows.filter((t) => t.type === String(params['filter[type]']).toUpperCase());
       return respond(200, { animethemes: rows, links: { last: lastPageUrl('animetheme', r.total, size) }, meta: { total: r.total } });
     }
