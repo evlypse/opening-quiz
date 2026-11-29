@@ -2109,7 +2109,6 @@
   }
 
   let searching = false;             // une recherche en ligne est en cours (affiche « Recherche… »)
-  let searchDiag = '';               // ligne de diagnostic TEMPORAIRE affichée sous les suggestions
 
   async function remoteSearch(query, seq) {
     const qn = norm(query);
@@ -2123,16 +2122,11 @@
     loadingHold++;                   // l'indexation de fond se met en pause : elle ralentirait la recherche
     searching = true;
     renderSuggestions();
-    const tSearch = Date.now();
-    searchDiag = '';
     try {
       const res = await searchRequest(query, signal);
-      if (!res || !res.ok) { searchDiag = 'diag : ' + ((Date.now() - tSearch) / 1000).toFixed(1) + ' s · réponse ' + (res ? res.status : 'aucune'); return; }
+      if (!res || !res.ok) return;
 
       const raw = (await res.json()).anime || [];
-      searchDiag = 'diag : ' + ((Date.now() - tSearch) / 1000).toFixed(1) + ' s · include=' + (SEARCH_INCS[searchCfg.inc] || 'aucun') + ' · filtre has=' + searchCfg.has
-        + ' · clés reçues : ' + (raw[0] ? Object.keys(raw[0]).join(',') : '-')
-        + ' · synonymes : ' + raw.slice(0, 4).map((a) => String(a.name || '').slice(0, 14) + '=' + synsOf(a).length + (synsOf(a)[0] ? '[' + String(synsOf(a)[0].type) + ']' : '')).join(' | ');
       const entries = raw.map(entryInfo);
       indexEntries(entries);
       const groups = groupRemote(entries);
@@ -2175,14 +2169,6 @@
       });
       suggestionsEl.appendChild(li);
     });
-    if (searchDiag && !searching) {
-      const d = document.createElement('li');
-      d.textContent = searchDiag;
-      d.className = 'searching';
-      d.setAttribute('data-no-i18n', '');
-      d.style.fontSize = '0.7rem';
-      suggestionsEl.appendChild(d);
-    }
     if (searching) {
       const li = document.createElement('li');
       li.textContent = 'Recherche…';
@@ -2190,7 +2176,7 @@
       li.setAttribute('aria-disabled', 'true');
       suggestionsEl.appendChild(li);
     }
-    const open = suggestions.length > 0 || searching || !!searchDiag;
+    const open = suggestions.length > 0 || searching;
     suggestionsEl.classList.toggle('hidden', !open);
     animeInput.setAttribute('aria-expanded', String(open));
   }
@@ -2209,7 +2195,6 @@
     answerMsg.textContent = '';
     searchSeq++;                                    // annule les recherches en cours
     searching = false;
-    searchDiag = '';
     clearTimeout(searchTimer);
     closeSuggestions();
   }

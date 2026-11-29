@@ -16,13 +16,67 @@
   <p>Cette page teste l'accès à l'API GraphQL d'AnimeThemes et affiche le résultat. En cas de problème, envoie une capture d'écran de ce qui s'affiche.</p>
   <button id="go" type="button">Lancer le test</button>
   <pre id="out">Clique sur « Lancer le test ».</pre>
-  <script src="js/gql.js?v=20261102"></script>
+  <script src="js/gql.js?v=20261103"></script>
   <script>
+    var RELAY = 'https://opening-proxy.lansorrien.workers.dev/';
+    var AUDIO = 'https://a.animethemes.moe/ShamanKing2021-OP1.ogg';
+
+    // Même méthode que le site : volume par tranches de 10 ms, premier son = 4 tranches de suite au-dessus du seuil
+    function firstSound(data) {
+      var ch = []; for (var c = 0; c < data.numberOfChannels; c++) ch.push(data.getChannelData(c));
+      var rate = data.sampleRate, win = Math.round(0.01 * rate), count = Math.floor(Math.min(data.length, 40 * rate) / win);
+      var rms = new Float32Array(count);
+      for (var k = 0; k < count; k++) { var sum = 0; for (var c2 = 0; c2 < ch.length; c2++) for (var j = k * win; j < (k + 1) * win; j++) sum += ch[c2][j] * ch[c2][j]; rms[k] = Math.sqrt(sum / (win * ch.length)); }
+      var sorted = Array.prototype.slice.call(rms).sort(function (a, b) { return a - b; });
+      var ref = sorted[Math.min(count - 1, Math.floor(count * 0.9))];
+      var thr = Math.max(0.004, 0.12 * ref), run = 0;
+      for (var i = 0; i < count; i++) { if (rms[i] >= thr) { if (++run >= 4) return { t: Math.max(0, (i - 3) * 0.01 - 0.03), ref: ref, thr: thr }; } else run = 0; }
+      return { t: -1, ref: ref, thr: thr };
+    }
+
+    async function audioTests(add) {
+      add('');
+      add('--- Audio (mode Progressif) ---');
+      add('A. Lecture directe d\'un fichier audio depuis le navigateur…');
+      try {
+        var r0 = await fetch(AUDIO, { headers: { Range: 'bytes=0-1000' } });
+        add('   Statut ' + r0.status + ' : l\'accès direct est AUTORISÉ.');
+      } catch (e) { add('   Bloqué par le navigateur (normal : AnimeThemes n\'autorise pas la lecture directe).'); }
+
+      add('B. Début du fichier via le relais Cloudflare…');
+      var buf = null;
+      try {
+        var r1 = await fetch(RELAY + '?u=' + encodeURIComponent(AUDIO));
+        if (!r1.ok) add('   ÉCHEC : statut ' + r1.status + ' — ' + (await r1.text()).slice(0, 120));
+        else { buf = await r1.arrayBuffer(); add('   OK : ' + buf.byteLength + ' octets reçus.'); }
+      } catch (e) { add('   ÉCHEC : ' + e.message); }
+
+      add('C. Fichier entier via le relais Cloudflare…');
+      try {
+        var r2 = await fetch(RELAY + '?u=' + encodeURIComponent(AUDIO) + '&full=1');
+        if (!r2.ok) add('   ÉCHEC : statut ' + r2.status + ' — ' + (await r2.text()).slice(0, 120));
+        else add('   OK : ' + (await r2.arrayBuffer()).byteLength + ' octets reçus.');
+      } catch (e) { add('   ÉCHEC : ' + e.message); }
+
+      add('D. Analyse du premier son (sur le début reçu en B)…');
+      if (!buf) { add('   Impossible : le début du fichier n\'a pas pu être reçu.'); return; }
+      try {
+        var Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+        var ctx = new Ctx(1, 1, 22050);
+        var data = await new Promise(function (res, rej) { var p = ctx.decodeAudioData(buf, res, rej); if (p && p.then) p.then(res, rej); });
+        var f = firstSound(data);
+        add('   Fichier décodé : ' + data.duration.toFixed(1) + ' s analysées. Volume habituel ' + f.ref.toFixed(3) + ', seuil ' + f.thr.toFixed(3) + '.');
+        add('   Premier son à : ' + (f.t < 0 ? 'introuvable' : f.t.toFixed(2) + ' s'));
+      } catch (e) { add('   Décodage impossible : ' + (e && e.message ? e.message : e)); }
+    }
+
     document.getElementById('go').addEventListener('click', async function () {
       var out = document.getElementById('out');
       out.textContent = '';
       var add = function (m) { out.textContent += m + '\n'; };
       try { await window.AT_GQL.diagnose(add); } catch (e) { add('Erreur : ' + e.message); }
+      try { await audioTests(add); } catch (e) { add('Erreur audio : ' + e.message); }
+      add('Terminé.');
     });
   </script>
 </body>
